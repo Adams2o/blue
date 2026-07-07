@@ -13,6 +13,9 @@ import {
 } from "viem"
 
 import SendButton from "./components/send/SendButton"
+import IntentRouterCard from "./components/router/IntentRouterCard"
+import AgentCheckoutCard from "./components/checkout/AgentCheckoutCard"
+import type { CheckoutPlan } from "./lib/checkoutTypes"
 import {
   ACCOUNT_HISTORY_BLOCK_WINDOW,
   ARC_CHAIN,
@@ -33,6 +36,8 @@ import {
   stripArcSuffix,
   toArcName,
 } from "./lib/nameService"
+import { sendErc20Token } from "./lib/tokenTransfer"
+import type { PaymentRoute } from "./lib/routeTypes"
 import { useWallet } from "./providers/WalletProvider"
 
 import "./App.css"
@@ -51,6 +56,8 @@ type OperationMode =
   | "swap"
   | "bridge"
   | "cross-chain"
+  | "router"
+  | "checkout"
   | "history"
   | "profile"
   | "docs"
@@ -132,6 +139,8 @@ const navGroups: Array<{
       { mode: "swap", label: "Swap" },
       { mode: "bridge", label: "Bridge" },
       { mode: "cross-chain", label: "Cross-chain" },
+      { mode: "router", label: "Blue AI Router", badge: "AI" },
+      { mode: "checkout", label: "Blue Pay", badge: "AI" },
       { mode: "history", label: "History", badge: "Live" },
     ],
   },
@@ -685,6 +694,129 @@ function App() {
         amount: crossAmount,
         token: crossTokenIn,
         direction: "neutral",
+        hash: result.hash,
+        explorerUrl: result.explorerUrl,
+      })
+    }
+  }
+
+  // ─── AI PAYMENT ROUTER EXECUTOR ────────────────────────────────────────────
+  // this runs each step the route planner decided: send, swap, and/or bridge.
+  // it reuses the same circle kit and arc wallet logic the rest of the app uses.
+  const executePaymentRoute = async (route: PaymentRoute) => {
+    const result = await runOperation("Running AI payment route...", async () => {
+      const provider = await getProvider()
+      await ensureArcNetwork(provider)
+
+      let lastHash: string | undefined
+      let lastExplorerUrl = ""
+
+      for (const step of route.steps) {
+        // ── SEND on arc ──────────────────────────────────────────────────────
+        if (step.type === "send") {
+          const recipientAddress = await resolveRecipient(step.recipient)
+          const tokenAddress = step.token === "USDC" ? USDC_ADDRESS : EURC_ADDRESS
+
+          if (!tokenAddress) {
+            throw new Error(`Token address not configured for ${step.token}`)
+          }
+
+          const sendResult = await sendErc20Token({
+            provider,
+            tokenAddress,
+            recipient: recipientAddress,
+            amount: step.amount,
+          })
+
+          lastHash = sendResult.hash
+          lastExplorerUrl = getExplorerUrl(sendResult.hash) ?? ""
+        }
+
+        // ── SWAP on arc ──────────────────────────────────────────────────────
+        if (step.type === "swap") {
+          if (!CIRCLE_KIT_KEY) throw new Error("Missing VITE_CIRCLE_KIT_KEY")
+
+          const adapter = await getAdapter()
+          const swapResult = await withCircleBrowserFetch(() =>
+            kit.swap({
+              from: { adapter, chain: "Arc_Testnet" },
+              tokenIn: step.tokenIn,
+              tokenOut: step.tokenOut,
+              amountIn: step.amount,
+              config: {
+                kitKey: CIRCLE_KIT_KEY,
+                slippageBps: 300,
+              },
+            }),
+          )
+
+          lastHash = swapResult.txHash
+          lastExplorerUrl = swapResult.explorerUrl ?? ""
+        }
+
+        // ── BRIDGE arc → other chain ─────────────────────────────────────────
+        if (step.type === "bridge") {
+          const adapter = await getAdapter()
+          const bridgeResult = await kit.bridge({
+            from: { adapter, chain: "Arc_Testnet" },
+            to: { adapter, chain: step.toChain },
+            amount: step.amount,
+            token: "USDC",
+          })
+
+          lastHash = bridgeResult.steps.find((s) => s.txHash)?.txHash
+          lastExplorerUrl = extractStepExplorerUrl(bridgeResult)
+        }
+      }
+
+      return {
+        hash: lastHash,
+        explorerUrl: lastExplorerUrl,
+      }
+    })
+
+    if (result) {
+      recordActivity({
+        type: "cross-chain",
+        label: route.title,
+        meta: route.summary,
+        amount: route.intent.amount,
+        token: route.intent.sourceToken,
+        direction: "negative",
+        hash: result.hash,
+        explorerUrl: result.explorerUrl,
+      })
+    }
+  }
+
+  // ─── AI AGENT CHECKOUT EXECUTOR ─────────────────────────────────────────────
+  // pays the selected provider's wallet in USDC on Arc.
+  const executeCheckoutPayment = async (plan: CheckoutPlan) => {
+    const result = await runOperation("Sending payment to provider...", async () => {
+      const provider = await getProvider()
+      await ensureArcNetwork(provider)
+
+      const sendResult = await sendErc20Token({
+        provider,
+        tokenAddress: USDC_ADDRESS,
+        recipient: plan.selected.walletAddress,
+        amount: plan.amountUsdc,
+      })
+
+      return {
+        hash: sendResult.hash,
+        explorerUrl: getExplorerUrl(sendResult.hash) ?? "",
+      }
+    })
+
+    if (result) {
+      recordActivity({
+        type: "send",
+        label: `Paid ${plan.selected.name}`,
+        meta: plan.selected.description,
+        amount: plan.amountUsdc,
+        token: "USDC",
+        direction: "negative",
         hash: result.hash,
         explorerUrl: result.explorerUrl,
       })
@@ -1247,10 +1379,11 @@ function App() {
         </article>
         <article className="doc-card">
           <span>04</span>
-          <h2>Arc Name Service</h2>
+          <h2>Blue AI Router</h2>
           <p>
-            Users can mint a permanent .arc name after they fund their wallet,
-            then use that identity instead of long addresses across the app.
+            Type what you want in plain English. The AI Router parses your intent,
+            plans the cheapest route using send, swap, and bridge, and executes
+            it with one confirmation.
           </p>
         </article>
       </div>
@@ -1324,8 +1457,33 @@ function App() {
     if (mode === "swap") return <div className="focus-grid">{renderSwapCard()}{renderActivityCard(6)}</div>
     if (mode === "bridge") return <div className="focus-grid">{renderBridgeCard()}{renderActivityCard(6)}</div>
     if (mode === "cross-chain") return <div className="focus-grid">{renderCrossChainCard()}{renderActivityCard(6)}</div>
+
+    // ── AI ROUTER PAGE ────────────────────────────────────────────────────────
+    if (mode === "router") {
+      return (
+        <div className="focus-grid">
+          <IntentRouterCard
+            balances={balances.map((b) => ({ symbol: b.symbol, balance: b.balance }))}
+            onExecute={executePaymentRoute}
+          />
+          {renderActivityCard(6)}
+        </div>
+      )
+    }
+
     if (mode === "history") return <div className="single-column">{renderActivityCard()}</div>
     if (mode === "docs") return renderDocsPage()
+
+    // ── BLUE PAY / AI AGENT CHECKOUT PAGE ───────────────────────────────────────
+    if (mode === "checkout") {
+      return (
+        <div className="focus-grid">
+          <AgentCheckoutCard onPay={executeCheckoutPayment} />
+          {renderActivityCard(6)}
+        </div>
+      )
+    }
+
 
     if (mode === "profile") {
       return (
@@ -1380,6 +1538,12 @@ function App() {
               </button>
               <button type="button" className="qbtn" onClick={() => setMode("cross-chain")}>
                 Route
+              </button>
+              <button type="button" className="qbtn" onClick={() => setMode("router")}>
+                Blue AI Router
+              </button>
+              <button type="button" className="qbtn" onClick={() => setMode("checkout")}>
+                Blue Pay
               </button>
               <a className="qbtn" href={FAUCET_URL} target="_blank">
                 Faucet
